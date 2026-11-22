@@ -37,6 +37,20 @@ namespace GorillaDesktop
         private ConfigEntry<bool> touchEnabled, showLogo, pressSound, locked;
         private ConfigEntry<string> audioSavedDefault, lockedPose;
         private ConfigEntry<string> addedApps;
+        private ConfigEntry<string> shareServer;
+        private ConfigEntry<bool> shareMine, showOthers;
+        private ConfigEntry<float> othersVolume, shareQuality;
+        private ConfigEntry<int> shareFps;
+
+        // Paylaşım: benim yayınım ve izlediğim diğer ekranlar (anahtar: oda|oyuncu)
+        private StreamPublisher publisher;
+        private string publisherRoom;
+        private ShareAudio shareAudio;
+        private readonly Dictionary<string, RemoteScreen> remotes = new Dictionary<string, RemoteScreen>();
+        private readonly List<ScreenShare.Sharer> sharers = new List<ScreenShare.Sharer>();
+        private readonly HashSet<string> seenRemotes = new HashSet<string>();
+        private readonly List<string> goneRemotes = new List<string>();
+        private float nextStatusRefresh;
 
         private IScreenSource source;
         private Material screenMat;
@@ -108,6 +122,17 @@ namespace GorillaDesktop
             touchEnabled = Config.Bind("Dokunma", "Acik", true, "VR: click by touching the screen with your index fingertip");
             pressSound = Config.Bind("Dokunma", "TikSesi", true, "GT button click sound and vibration when pressing");
             addedApps = Config.Bind("Menu", "EklenenUygulamalar", "", "Used by the mod: apps added from the + page (comma separated)");
+
+            shareServer = Config.Bind("Share", "Server", "wss://gorilladesktop.onrender.com",
+                "Relay server address. Empty = sharing off");
+            shareMine = Config.Bind("Share", "ShareMyScreen", false,
+                "Let modded players in private/modded rooms see your screen and hear your PC sound " +
+                "(everything on your monitor, including messages and notifications). Gorilla Tag's own sound is not sent");
+            showOthers = Config.Bind("Share", "ShowOthersScreens", false,
+                "See and hear other players' shared screens. Off = nothing is downloaded");
+            othersVolume = Config.Bind("Share", "OthersVolume", 0.8f, "Volume of other players' screens (0 - 1)");
+            shareQuality = Config.Bind("Share", "Quality", 0.6f, "Image quality of your shared screen (0.3 - 0.9). Higher = sharper but more internet");
+            shareFps = Config.Bind("Share", "FPS", 12, "Frames per second of your shared screen");
 
             Native.TrySetDpiAware();
 
@@ -204,6 +229,10 @@ namespace GorillaDesktop
             // Kilitliyken Y ekranı kapatmaz; kapalıysa kilitli yerinde açar
             if (toggle && !prevToggle && !(visible && locked.Value)) SetVisible(!visible, tagger);
             prevToggle = toggle;
+
+            // Paylaşım ekranım kapalıyken de çalışır (başkalarının ekranları görünmeye devam eder)
+            try { UpdateSharing(); }
+            catch (Exception e) { Log.LogWarning("Paylaşım hatası: " + e.Message); }
 
             if (!visible)
             {
@@ -700,6 +729,7 @@ namespace GorillaDesktop
             source.Stop();
             source.Dispose();
             source = CreateSource(IsVR());
+            source.Publisher = publisher;
             screenAspect = source.SourceHeight / (float)source.SourceWidth;
             SetScreenWidth(screenWidth);
             screenMat.mainTexture = source.Texture;
@@ -763,6 +793,9 @@ namespace GorillaDesktop
             settings.AddToggle("Touch", () => touchEnabled.Value, () => touchEnabled.Value = !touchEnabled.Value);
             settings.AddToggle("Click sound", () => pressSound.Value, () => pressSound.Value = !pressSound.Value);
             settings.AddToggle("GTV logo", () => showLogo.Value, () => { showLogo.Value = !showLogo.Value; RebuildModel(); });
+            settings.AddToggle("Share my screen", () => shareMine.Value, () => shareMine.Value = !shareMine.Value);
+            settings.AddToggle("Show others' screens", () => showOthers.Value, () => showOthers.Value = !showOthers.Value);
+            settings.AddInfo("Sharing", ShareStatus);
             settings.AddAction("Bring screen to me", ResetScreenPose);
             settings.AddInfo("Capture", () => $"{(source is GpuCapture ? "GPU" : "Fallback")}  {source.Width}x{source.Height}");
             settings.Finish();
@@ -834,8 +867,114 @@ namespace GorillaDesktop
             Native.SetCursorPos(target.x, target.y);
         }
 
+        // ---------------------------------------------------------------- paylaşım
+
+        private bool ShareConfigured => !string.IsNullOrWhiteSpace(shareServer.Value);
+
+        // Her kare: benim yayınımı ve lobideki diğer paylaşılan ekranları güncel tut
+        private void UpdateSharing()
+        {
+            var allowed = ShareConfigured && ScreenShare.InAllowedRoom;
+            var room = allowed ? ScreenShare.RoomName : "";
+
+            // Benim ekranım: paylaşım açık, ekranım açık ve izin verilen odadayım
+            if (allowed && shareMine.Value && visible && source != null)
+            {
+                if (publisher == null || publisherRoom != room) StartPublisher(room);
+                ScreenShare.Publish(true, screen, screenWidth, screenAspect);
+            }
+            else
+            {
+                if (publisher != null) StopPublisher();
+                ScreenShare.Publish(false, null, 0f, 0f);
+            }
+
+            // Diğerlerinin ekranları
+            if (allowed && showOthers.Value) ScreenShare.GetSharers(sharers);
+            else sharers.Clear();
+
+            seenRemotes.Clear();
+            foreach (var s in sharers)
+            {
+                var key = room + "|" + ScreenShare.UserIdOf(s.Player);
+                seenRemotes.Add(key);
+                if (!remotes.TryGetValue(key, out var remote))
+                {
+                    if (font == null) font = Font.CreateDynamicFontFromOSFont(new[] { "Segoe UI", "Segoe UI Symbol", "Arial" }, 64);
+                    var channel = StreamConnection.ChannelId(room, ScreenShare.UserIdOf(s.Player), "");
+                    remote = new RemoteScreen(key, new StreamViewer(shareServer.Value, "", channel), MakeMaterial, font, othersVolume.Value, showLogo.Value);
+                    remotes[key] = remote;
+                    Log.LogInfo($"Paylaşılan ekran izleniyor: {s.Player.NickName}");
+                }
+                remote.SetVolume(othersVolume.Value);
+                remote.Update(s.Position, s.Rotation, s.Width, s.Aspect, s.Player.NickName);
+            }
+
+            goneRemotes.Clear();
+            foreach (var key in remotes.Keys)
+                if (!seenRemotes.Contains(key)) goneRemotes.Add(key);
+            foreach (var key in goneRemotes)
+            {
+                remotes[key].Destroy();
+                remotes.Remove(key);
+            }
+
+            // Panel açıksa durum yazısını güncel tut
+            if (settings != null && settings.Open && Time.time >= nextStatusRefresh)
+            {
+                nextStatusRefresh = Time.time + 1f;
+                settings.Refresh();
+            }
+        }
+
+        private void StartPublisher(string room)
+        {
+            if (publisher != null) StopPublisher();
+            publisherRoom = room;
+            publisher = new StreamPublisher(shareServer.Value, "", StreamConnection.ChannelId(room, ScreenShare.MyUserId, ""),
+                Mathf.Clamp(shareQuality.Value, 0.3f, 0.9f), Mathf.Clamp(shareFps.Value, 1, 30));
+            source.Publisher = publisher;
+            if (shareAudio == null) shareAudio = new ShareAudio();
+            shareAudio.Publisher = publisher;
+            shareAudio.Start();
+            Log.LogInfo("Ekran paylaşımı başladı");
+        }
+
+        private void StopPublisher()
+        {
+            if (source != null) source.Publisher = null;
+            if (shareAudio != null)
+            {
+                shareAudio.Publisher = null;
+                var audio = shareAudio;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ => audio.Stop());
+                shareAudio = null;
+            }
+            var old = publisher;
+            publisher = null;
+            publisherRoom = null;
+            // Bağlantı kapanırken oyun beklemesin
+            if (old != null) System.Threading.ThreadPool.QueueUserWorkItem(_ => old.Dispose());
+            Log.LogInfo("Ekran paylaşımı durdu");
+        }
+
+        private string ShareStatus()
+        {
+            if (!ShareConfigured) return "No server set";
+            if (!ScreenShare.InRoom) return "Not in a room";
+            if (!ScreenShare.InAllowedRoom) return "Private/modded rooms only";
+            var others = showOthers.Value ? $"  ·  {remotes.Count} shared" : "";
+            if (publisher != null)
+                return (publisher.Status == "Live" ? $"Live · {publisher.Viewers} watching" : publisher.Status) + others;
+            if (shareMine.Value && !visible) return "Open your screen to share" + others;
+            return (shareMine.Value ? "Starting" : "Not sharing") + others;
+        }
+
         private void Cleanup()
         {
+            if (publisher != null) StopPublisher();
+            foreach (var r in remotes.Values) r.Destroy();
+            remotes.Clear();
             source?.Dispose();
             source = null;
         }

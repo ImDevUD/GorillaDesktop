@@ -146,8 +146,9 @@ namespace GorillaDesktop
 
             var before = new HashSet<IntPtr>(WindowsOf(exeName));
             var args = $"{BrowserFlags} --app={url} --start-fullscreen --window-position={monitor.Left},{monitor.Top} --window-size={monitor.Width},{monitor.Height}";
-            var started = Process.Start(new ProcessStartInfo(Browser, args) { UseShellExecute = false });
-            if (!ours && started != null) browserPid = started.Id;
+            // Oyunun alt işlemi olmasın: paylaşım sesi "oyun hariç" yakalanınca Edge'in sesi de gitsin
+            var startedPid = ProcessLauncher.Start(Browser, args);
+            if (!ours && startedPid != 0) browserPid = startedPid;
 
             // Yeni açılan pencereyi bul (tarayıcı zaten açıksa işlem kimliği işe yaramaz; yeni pencereye bakıyoruz)
             for (var waited = 0; waited < 15000; waited += 150)
@@ -181,7 +182,7 @@ namespace GorillaDesktop
 
         private static IntPtr StartDesktop(DesktopApp app)
         {
-            Process.Start(new ProcessStartInfo(app.Exe, app.Args) { UseShellExecute = true });
+            ProcessLauncher.Start(app.Exe, app.Args, shellFallback: true);
             // Program zaten açıksa öne gelir, değilse açılmasını bekle; en büyük ana penceresini al
             for (var waited = 0; waited < 20000; waited += 250)
             {
