@@ -3,6 +3,9 @@
 A BepInEx mod that puts a TV inside Gorilla Tag. Open a home screen in VR, tap YouTube, Netflix,
 Discord and more with your finger, or show your whole PC desktop.
 
+> **Only download GorillaDesktop from [this repository's Releases](https://github.com/ImDevUD/GorillaDesktop/releases).**
+> Copies on other websites or mod managers are reuploads made without permission and may be modified.
+
 ## Features
 
 - **TV home screen:** Live clock, app tiles and your PC screen ("My Screen") in one menu.
@@ -73,3 +76,8 @@ dotnet build GorillaDesktop -c Release
 
 The menu images in `GorillaDesktop/Assets` are embedded into the DLL. The built DLL is copied to the
 game's `BepInEx\plugins` folder automatically.
+
+## License
+
+Free to download and use. Reuploading or redistributing the mod anywhere else, or publishing it
+under another name, is not allowed without permission. See [LICENSE](LICENSE).
